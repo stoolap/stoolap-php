@@ -189,17 +189,17 @@ Pass configuration as query parameters in the path:
 
 ```php
 // Maximum durability: fsync on every write
-$db = Database::open('./mydata?sync_mode=full');
+$db = Database::open('./durable?sync_mode=full');
 
 // High throughput: no fsync, data durable at checkpoint
-$db = Database::open('./mydata?sync_mode=none');
+$db = Database::open('./fast?sync_mode=none');
 
 // Custom checkpoint interval with compression
-$db = Database::open('./mydata?checkpoint_interval=60&compression=on');
+$db = Database::open('./compressed?checkpoint_interval=60&compression=on');
 
 // Multiple options
 $db = Database::open(
-    './mydata?sync_mode=normal&checkpoint_interval=120&compact_threshold=4'
+    './tuned?sync_mode=normal&checkpoint_interval=120&compact_threshold=4'
 );
 ```
 
@@ -359,7 +359,7 @@ All methods throw `Stoolap\StoolapException` (extends `\RuntimeException`) on er
 use Stoolap\StoolapException;
 
 try {
-    $db->execute('INSERT INTO users VALUES ($1, $2)', [1, null]); // NOT NULL violation
+    $db->execute('INSERT INTO users (id, name) VALUES ($1, $2)', [1, null]); // NOT NULL violation
 } catch (StoolapException $e) {
     echo $e->getMessage();
 }
