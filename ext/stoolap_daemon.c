@@ -1226,7 +1226,8 @@ static void handle_request(conn_t *c)
         }
         int32_t rc = stoolap_tx_commit(tx);
         if (rc != 0) {
-            write_error(c, stoolap_tx_errmsg(tx));
+            /* tx is consumed (freed); its error is in the global slot */
+            write_error(c, stoolap_errmsg(NULL));
             /* Remove slot even on error — tx is consumed */
         }
         tx_remove(c, tid);
@@ -1250,7 +1251,8 @@ static void handle_request(conn_t *c)
         }
         int32_t rc = stoolap_tx_rollback(tx);
         if (rc != 0) {
-            write_error(c, stoolap_tx_errmsg(tx));
+            /* tx is consumed (freed); its error is in the global slot */
+            write_error(c, stoolap_errmsg(NULL));
         }
         tx_remove(c, tid);
         if (rc == 0) {
@@ -1392,7 +1394,8 @@ static void handle_request(conn_t *c)
         } else {
             rc = stoolap_tx_commit(batch_tx);
             if (rc != 0) {
-                write_error(c, stoolap_errmsg(c->db));
+                /* batch_tx is consumed; its error is in the global slot */
+                write_error(c, stoolap_errmsg(NULL));
             } else {
                 write_ok_i64(c, total_affected);
             }

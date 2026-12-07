@@ -15,8 +15,8 @@ Built as a native PHP extension (C) for minimal overhead.
 Download a package matching your PHP version and platform from [GitHub Releases](https://github.com/stoolap/stoolap-php/releases). Each archive contains both the PHP extension and the stoolap library.
 
 ```bash
-tar xzf stoolap-v0.5.1-php8.4-linux-x86_64.tar.gz
-cd stoolap-v0.5.1-php8.4-linux-x86_64
+tar xzf stoolap-v0.5.2-php8.4-linux-x86_64.tar.gz
+cd stoolap-v0.5.2-php8.4-linux-x86_64
 
 # Install the shared library
 sudo cp libstoolap.so /usr/local/lib/
@@ -172,14 +172,14 @@ File-based databases persist data to disk using WAL (Write-Ahead Logging) and an
 ```php
 $db = Database::open('./mydata');
 
-$db->exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)');
+$db->exec('CREATE TABLE kv (name TEXT UNIQUE, value TEXT)');
 $db->execute('INSERT INTO kv VALUES ($1, $2)', ['hello', 'world']);
 $db->close();
 
 // Reopen - data is still there
 $db2 = Database::open('./mydata');
-$row = $db2->queryOne('SELECT * FROM kv WHERE key = $1', ['hello']);
-// ['key' => 'hello', 'value' => 'world']
+$row = $db2->queryOne('SELECT * FROM kv WHERE name = $1', ['hello']);
+// ['name' => 'hello', 'value' => 'world']
 $db2->close();
 ```
 
@@ -189,17 +189,17 @@ Pass configuration as query parameters in the path:
 
 ```php
 // Maximum durability: fsync on every write
-$db = Database::open('./mydata?sync_mode=full');
+$db = Database::open('./durable?sync_mode=full');
 
 // High throughput: no fsync, data durable at checkpoint
-$db = Database::open('./mydata?sync_mode=none');
+$db = Database::open('./fast?sync_mode=none');
 
 // Custom checkpoint interval with compression
-$db = Database::open('./mydata?checkpoint_interval=60&compression=on');
+$db = Database::open('./compressed?checkpoint_interval=60&compression=on');
 
 // Multiple options
 $db = Database::open(
-    './mydata?sync_mode=normal&checkpoint_interval=120&compact_threshold=4'
+    './tuned?sync_mode=normal&checkpoint_interval=120&compact_threshold=4'
 );
 ```
 
@@ -359,11 +359,13 @@ All methods throw `Stoolap\StoolapException` (extends `\RuntimeException`) on er
 use Stoolap\StoolapException;
 
 try {
-    $db->execute('INSERT INTO users VALUES ($1, $2)', [1, null]); // NOT NULL violation
+    $db->execute('INSERT INTO users (id, name) VALUES ($1, $2)', [1, null]); // NOT NULL violation
 } catch (StoolapException $e) {
     echo $e->getMessage();
 }
 ```
+
+The exception carries the engine's message unchanged; the C library gives no error code, so the message is the only way to tell errors apart. A write that meets another open transaction's write fails with a message that starts with `write conflict:`, which is worth retrying. A COMMIT that fails has already rolled the transaction back, so the `Transaction` object is closed after it throws.
 
 ### Supported Types
 
@@ -375,7 +377,13 @@ try {
 | `bool` | `BOOLEAN` | |
 | `null` | `NULL` | |
 | `array` / `object` | `JSON` | Auto-encoded/decoded |
-| `DateTimeInterface` | `TIMESTAMP` | Converted to nanoseconds |
+| `DateTimeInterface` | `TIMESTAMP` | Converted to nanoseconds; outside 1677-09-21 to 2262-04-11 sent as UTC text with microseconds |
+
+A TIMESTAMP reads as an ISO 8601 string in UTC with nine fraction digits, such as `2024-06-15T12:30:45.000000000Z`. The engine stores years 0000 to 9999, but a time outside 1677-09-21 to 2262-04-11 has no 64-bit count of nanoseconds, so the engine hands it over as its RFC 3339 text and the driver returns that text as it is, such as `0001-01-01T00:00:00+00:00`.
+
+### Upgrading from 0.5.1
+
+Driver 0.5.2 runs the Stoolap 0.5.2 engine. A database that 0.5.2 has opened does not open in 0.5.1 or earlier, so copy the database directory before you upgrade if you may need to go back. Several statements that 0.5.1 answered now fail: a positional parameter too many, a CAST or arithmetic on a value that is not a number, a double-quoted word that names no column (write text in single quotes), an unknown PRAGMA or SET, a FROM that names a table twice, and `KEY` as a bare column name. The [Stoolap 0.5.2 release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) list every change.
 
 ## PHP-FPM / Web Server Support
 

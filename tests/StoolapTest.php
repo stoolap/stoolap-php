@@ -2215,4 +2215,127 @@ class StoolapTest extends TestCase
         }
         $this->assertSame(0, $seen);
     }
+
+    // A TIMESTAMP outside 1677-09-21..2262-04-11 has no int64 of nanoseconds, so the
+    // engine hands it over as its RFC 3339 text; the nanosecond edges stay timestamps.
+    private const FAR_TIMESTAMPS = [
+        1 => ['0001-01-01 00:00:00', '0001-01-01T00:00:00+00:00'],
+        2 => ['1500-06-15 12:00:00.123456', '1500-06-15T12:00:00.123456+00:00'],
+        3 => ['9999-12-31 23:59:59.999999', '9999-12-31T23:59:59.999999+00:00'],
+        4 => ['1680-01-01 00:00:00.000000001', '1680-01-01T00:00:00.000000001Z'],
+        5 => ['2253-12-31 23:59:59.999999999', '2253-12-31T23:59:59.999999999Z'],
+    ];
+
+    public function testFarTimestampsReadOnEveryPath(): void
+    {
+        $this->db->exec('CREATE TABLE ft (id INTEGER PRIMARY KEY, ts TIMESTAMP)');
+        foreach (self::FAR_TIMESTAMPS as $id => [$in]) {
+            $this->db->exec("INSERT INTO ft VALUES ($id, '$in')");
+        }
+        $want = array_map(fn ($c) => $c[1], self::FAR_TIMESTAMPS);
+        $sql = 'SELECT id, ts FROM ft ORDER BY id';
+        $stmt = $this->db->prepare($sql);
+        $tx = $this->db->begin();
+        $paths = [
+            'query' => $this->db->query($sql),
+            'prepared' => $stmt->query(),
+            'iterate' => iterator_to_array($this->db->iterate($sql), false),
+            'transaction' => $tx->query($sql),
+        ];
+        $tx->rollback();
+        foreach ($paths as $path => $rows) {
+            $this->assertSame($want, array_column($rows, 'ts', 'id'), $path);
+        }
+        $raw = $this->db->queryRaw($sql);
+        $this->assertSame(array_values($want), array_column($raw['rows'], 1));
+        $this->assertSame($want[3], $this->db->queryOne('SELECT ts FROM ft WHERE id = 3')['ts']);
+    }
+
+    public function testFarDateTimeParamsBindOnEveryPath(): void
+    {
+        $utc = new \DateTimeZone('UTC');
+        $dates = [
+            1 => new \DateTimeImmutable('0001-01-01 00:00:00', $utc),
+            2 => new \DateTimeImmutable('1500-06-15 12:00:00.123456', $utc),
+            3 => new \DateTime('9999-12-31 23:59:59.999999', $utc),
+            // the same instant as row 2, written in another zone
+            4 => new \DateTimeImmutable('1500-06-15 14:00:00.123456', new \DateTimeZone('+02:00')),
+            // inside the int64 range: still bound as nanoseconds
+            5 => new \DateTimeImmutable('2253-12-31 23:59:59.999999', $utc),
+        ];
+        $want = [
+            1 => '0001-01-01T00:00:00+00:00',
+            2 => '1500-06-15T12:00:00.123456+00:00',
+            3 => '9999-12-31T23:59:59.999999+00:00',
+            4 => '1500-06-15T12:00:00.123456+00:00',
+            5 => '2253-12-31T23:59:59.999999000Z',
+        ];
+        $this->db->exec('CREATE TABLE fp (path TEXT, id INTEGER, ts TIMESTAMP)');
+        $insert = 'INSERT INTO fp VALUES ($1, $2, $3)';
+        $stmt = $this->db->prepare($insert);
+        $batch = [];
+        foreach ($dates as $id => $dt) {
+            $this->db->execute($insert, ['execute', $id, $dt]);
+            $stmt->execute(['prepared', $id, $dt]);
+            $this->db->execute('INSERT INTO fp VALUES (:p, :i, :t)', ['p' => 'named', 'i' => $id, 't' => $dt]);
+            $batch[] = ['batch', $id, $dt];
+        }
+        $this->db->executeBatch($insert, $batch);
+        $tx = $this->db->begin();
+        foreach ($dates as $id => $dt) {
+            $tx->execute($insert, ['transaction', $id, $dt]);
+        }
+        $tx->commit();
+
+        foreach (['execute', 'prepared', 'named', 'batch', 'transaction'] as $path) {
+            $rows = $this->db->query('SELECT id, ts FROM fp WHERE path = $1 ORDER BY id', [$path]);
+            $this->assertSame($want, array_column($rows, 'ts', 'id'), $path);
+        }
+        foreach ($dates as $id => $dt) {
+            $row = $this->db->queryOne('SELECT CAST($1 AS TIMESTAMP) AS ts', [$dt]);
+            $this->assertSame($want[$id], $row['ts'], "CAST row $id");
+        }
+    }
+
+    public function testRefusedCommitReportsItsError(): void
+    {
+        $this->db->exec('CREATE TABLE rc (id INTEGER PRIMARY KEY)');
+        $first = $this->db->begin();
+        $second = $this->db->begin();
+        $first->execute('INSERT INTO rc VALUES ($1)', [1]);
+        $second->execute('INSERT INTO rc VALUES ($1)', [1]);
+        $first->commit();
+        try {
+            $second->commit();
+            $this->fail('the second commit should be refused');
+        } catch (StoolapException $e) {
+            $this->assertStringContainsString('primary key', $e->getMessage());
+        }
+        // a refused commit has rolled the transaction back
+        try {
+            $second->rollback();
+            $this->fail('rollback after a refused commit should throw');
+        } catch (StoolapException $e) {
+            $this->assertStringContainsString('already committed or rolled back', $e->getMessage());
+        }
+        $this->assertSame(1, $this->db->queryOne('SELECT COUNT(*) AS n FROM rc')['n']);
+    }
+
+    public function testWriteConflictError(): void
+    {
+        $this->db->exec('CREATE TABLE wc (id INTEGER PRIMARY KEY, v INTEGER)');
+        $this->db->execute('INSERT INTO wc VALUES ($1, $2)', [1, 0]);
+        $first = $this->db->begin();
+        $second = $this->db->begin();
+        $first->execute('UPDATE wc SET v = $1 WHERE id = $2', [1, 1]);
+        try {
+            $second->execute('UPDATE wc SET v = $1 WHERE id = $2', [2, 1]);
+            $this->fail('the second write should meet a write conflict');
+        } catch (StoolapException $e) {
+            $this->assertStringStartsWith('write conflict:', $e->getMessage());
+        }
+        $second->rollback();
+        $first->commit();
+        $this->assertSame(1, $this->db->queryOne('SELECT v FROM wc WHERE id = 1')['v']);
+    }
 }
