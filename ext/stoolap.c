@@ -166,15 +166,13 @@ static inline void decode_json_value(const uint8_t *data, uint32_t len, zval *de
 
 static inline void put2(char *p, int v) { p[0] = (char)('0' + v / 10); p[1] = (char)('0' + v % 10); }
 
-/* Format timestamp nanos → ISO 8601 string, returns length written.
- * Converts days to a civil date arithmetically (Hinnant's days_to_civil)
- * instead of gmtime_r + snprintf; years outside 0000-9999 take the libc path. */
-static inline int format_timestamp(int64_t nanos, char *tsbuf, size_t tsbuf_size)
+/* Format seconds since the epoch plus a nanosecond fraction (0..999999999)
+ * → ISO 8601 UTC string with `digits` fraction digits (9 or 6), returns the
+ * length written. Converts days to a civil date arithmetically (Hinnant's
+ * days_to_civil) instead of gmtime_r + snprintf; years outside 0000-9999 take
+ * the snprintf path. */
+static int format_utc(int64_t secs, int64_t frac, int digits, char *tsbuf, size_t tsbuf_size)
 {
-    int64_t secs = nanos / 1000000000LL;
-    int64_t frac = nanos % 1000000000LL;
-    if (frac < 0) { secs--; frac += 1000000000LL; }
-
     int64_t days = secs / 86400, sod = secs % 86400;
     if (sod < 0) { sod += 86400; days--; }
     int64_t z = days + 719468;
@@ -187,6 +185,8 @@ static inline int format_timestamp(int64_t nanos, char *tsbuf, size_t tsbuf_size
     int mon = (int)(mp < 10 ? mp + 3 : mp - 9);
     int64_t year = yoe + era * 400 + (mon <= 2);
 
+    if (digits == 6) frac /= 1000;
+
     if (year >= 0 && year <= 9999 && tsbuf_size >= 31) {
         char *p = tsbuf;
         put2(p, (int)(year / 100)); put2(p + 2, (int)(year % 100));
@@ -194,23 +194,29 @@ static inline int format_timestamp(int64_t nanos, char *tsbuf, size_t tsbuf_size
         p[10] = 'T'; put2(p + 11, (int)(sod / 3600)); p[13] = ':';
         put2(p + 14, (int)(sod / 60 % 60)); p[16] = ':'; put2(p + 17, (int)(sod % 60));
         p[19] = '.';
-        for (int i = 28; i >= 20; i--) { p[i] = (char)('0' + frac % 10); frac /= 10; }
-        p[29] = 'Z'; p[30] = '\0';
-        return 30;
+        for (int i = 19 + digits; i >= 20; i--) { p[i] = (char)('0' + frac % 10); frac /= 10; }
+        p[20 + digits] = 'Z'; p[21 + digits] = '\0';
+        return 21 + digits;
     }
 
-    time_t t = (time_t)secs;
-    struct tm tm_buf;
-    struct tm *tm = gmtime_r(&t, &tm_buf);
     return snprintf(tsbuf, tsbuf_size,
-        "%04d-%02d-%02dT%02d:%02d:%02d.%09" PRId64 "Z",
-        tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
-        tm->tm_hour, tm->tm_min, tm->tm_sec, frac);
+        "%04" PRId64 "-%02d-%02dT%02d:%02d:%02d.%0*" PRId64 "Z",
+        year, mon, day, (int)(sod / 3600), (int)(sod / 60 % 60), (int)(sod % 60),
+        digits, frac);
 }
 
-/* Convert DateTimeInterface → nanoseconds.
+/* Format timestamp nanos → ISO 8601 string with 9 fraction digits. */
+static inline int format_timestamp(int64_t nanos, char *tsbuf, size_t tsbuf_size)
+{
+    int64_t secs = nanos / 1000000000LL;
+    int64_t frac = nanos % 1000000000LL;
+    if (frac < 0) { secs--; frac += 1000000000LL; }
+    return format_utc(secs, frac, 9, tsbuf, tsbuf_size);
+}
+
+/* Read a DateTimeInterface as seconds since the epoch (UTC) and microseconds.
  * Returns 0 on success, -1 on failure (exception thrown or propagated). */
-static int datetime_to_nanos(zval *dt_obj, int64_t *out_nanos)
+static int datetime_parts(zval *dt_obj, int64_t *out_secs, int64_t *out_micro)
 {
     zval func_name, retval;
 
@@ -245,7 +251,8 @@ static int datetime_to_nanos(zval *dt_obj, int64_t *out_nanos)
     int64_t micro = strtoll(Z_STRVAL(retval), NULL, 10);
     zval_ptr_dtor(&retval);
 
-    *out_nanos = secs * 1000000000LL + micro * 1000LL;
+    *out_secs = secs;
+    *out_micro = micro;
     return 0;
 }
 
@@ -558,6 +565,7 @@ static char *strip_semicolon(const char *sql, size_t sql_len, size_t *out_len)
 static inline int fill_one_param(zval *val, StoolapValue *out,
     zend_string ***json_strs, int *json_count, int *json_alloc)
 {
+    zend_string *owned;
     out->_padding = 0;
     ZVAL_DEREF(val);
 
@@ -590,11 +598,22 @@ static inline int fill_one_param(zval *val, StoolapValue *out,
         break; /* fall through to JSON encode below */
     case IS_OBJECT:
         if (get_datetime_ce() && instanceof_function(Z_OBJCE_P(val), get_datetime_ce())) {
-            int64_t nanos;
-            if (datetime_to_nanos(val, &nanos) != 0) return FAILURE;
-            out->value_type = 5;
-            out->v.timestamp_nanos = nanos;
-            return SUCCESS;
+            int64_t secs, micro;
+            if (datetime_parts(val, &secs, &micro) != 0) return FAILURE;
+            /* int64 nanoseconds span -9223372036.854775808 s to 9223372036.854775807 s */
+            if (secs > -9223372036LL && secs < 9223372036LL) {
+                out->value_type = 5;
+                out->v.timestamp_nanos = secs * 1000000000LL + micro * 1000LL;
+                return SUCCESS;
+            }
+            /* Before 1677-09-21 or after 2262-04-11 no int64 of nanoseconds
+             * holds the instant: bind it as UTC text, which a TIMESTAMP column
+             * and CAST(... AS TIMESTAMP) read for years 0000 to 9999. */
+            char tsbuf[48];
+            int tslen = format_utc(secs, micro * 1000LL, 6, tsbuf, sizeof(tsbuf));
+            owned = zend_string_init(tsbuf, tslen, 0);
+            out->value_type = 3;
+            goto track;
         }
         break; /* fall through to JSON encode below */
     default:
@@ -612,17 +631,19 @@ static inline int fill_one_param(zval *val, StoolapValue *out,
         return FAILURE;
     }
     smart_str_0(&buf);
-
+    owned = buf.s;
     out->value_type = 6;
-    out->v.text.ptr = ZSTR_VAL(buf.s);
-    out->v.text.len = ZSTR_LEN(buf.s);
 
-    /* Track JSON string for cleanup */
+track:
+    out->v.text.ptr = ZSTR_VAL(owned);
+    out->v.text.len = ZSTR_LEN(owned);
+
+    /* Track the owned string for cleanup */
     if (*json_count >= *json_alloc) {
         *json_alloc = *json_alloc ? *json_alloc * 2 : 4;
         *json_strs = erealloc(*json_strs, sizeof(zend_string *) * *json_alloc);
     }
-    (*json_strs)[(*json_count)++] = buf.s;
+    (*json_strs)[(*json_count)++] = owned;
     return SUCCESS;
 }
 
@@ -2377,8 +2398,9 @@ PHP_METHOD(Stoolap_Database, executeBatch)
     if (clean_sql) efree(clean_sql);
 
     if (rc != 0) {
-        const char *err = stoolap_errmsg(obj->db);
-        zend_throw_exception(stoolap_exception_ce, err ? err : "executeBatch: commit failed", 0);
+        /* the commit consumed tx; its error is in the global slot */
+        const char *err = stoolap_errmsg(NULL);
+        zend_throw_exception(stoolap_exception_ce, err && *err ? err : "executeBatch: commit failed", 0);
         RETURN_THROWS();
     }
 
@@ -3844,9 +3866,9 @@ PHP_METHOD(Stoolap_Transaction, commit)
 
     int32_t rc = stoolap_tx_commit(tx);
     if (rc != 0) {
-        stoolap_db_obj *db_obj = Z_STOOLAP_DB_P(&obj->db_zv);
-        const char *err = db_obj->db ? stoolap_errmsg(db_obj->db) : NULL;
-        zend_throw_exception(stoolap_exception_ce, err ? err : "commit failed", 0);
+        /* the commit consumed tx (and rolled it back); its error is in the global slot */
+        const char *err = stoolap_errmsg(NULL);
+        zend_throw_exception(stoolap_exception_ce, err && *err ? err : "commit failed", 0);
         RETURN_THROWS();
     }
 }
@@ -3889,9 +3911,9 @@ PHP_METHOD(Stoolap_Transaction, rollback)
 
     int32_t rc = stoolap_tx_rollback(tx);
     if (rc != 0) {
-        stoolap_db_obj *db_obj = Z_STOOLAP_DB_P(&obj->db_zv);
-        const char *err = db_obj->db ? stoolap_errmsg(db_obj->db) : NULL;
-        zend_throw_exception(stoolap_exception_ce, err ? err : "rollback failed", 0);
+        /* the rollback consumed tx; its error is in the global slot */
+        const char *err = stoolap_errmsg(NULL);
+        zend_throw_exception(stoolap_exception_ce, err && *err ? err : "rollback failed", 0);
         RETURN_THROWS();
     }
 }
